@@ -197,4 +197,51 @@ SAMPLE_SCENARIOS: dict[str, dict] = {
             "allowPublishNotReady": ["a-hs", "b-hs"],
         },
     },
+    # 5) 值班员合表试算：6 对单副本 StatefulSet 组内互等 DNS，可改项只有
+    #    12 个 Headless Service 的 PNRA。分组枚举后只需 13 次推演（旧全集
+    #    枚举需 1873 次），最小改动 6 项（每组开 1 个 PNRA）。
+    "six-independent-pairs": {
+        "description": (
+            "6 对单副本 StatefulSet 各自在组内互等 DNS，仅 12 个 Service 的 "
+            "PNRA 可改；分组求解仅 13 次冷启动推演（上限 32），最小改动 6 项"
+        ),
+        "scenario": {
+            "statefulsets": [
+                {
+                    "name": name,
+                    "replicas": 1,
+                    "policy": "OrderedReady",
+                    "pods": [
+                        {"ordinal": 0, "requires": [[f"{peer}-hs", f"{peer}-0"]]}
+                    ],
+                }
+                for pair in [
+                    ("a", "b"), ("c", "d"), ("e", "f"),
+                    ("g", "h"), ("i", "j"), ("k", "l"),
+                ]
+                for name, peer in [(pair[0], pair[1]), (pair[1], pair[0])]
+            ],
+            "services": [
+                {
+                    "name": f"{name}-hs",
+                    "selectorStatefulSet": name,
+                    "publishNotReadyAddresses": False,
+                }
+                for pair in [
+                    ("a", "b"), ("c", "d"), ("e", "f"),
+                    ("g", "h"), ("i", "j"), ("k", "l"),
+                ]
+                for name in pair
+            ],
+            "allowParallel": [],
+            "allowPublishNotReady": [
+                f"{name}-hs"
+                for pair in [
+                    ("a", "b"), ("c", "d"), ("e", "f"),
+                    ("g", "h"), ("i", "j"), ("k", "l"),
+                ]
+                for name in pair
+            ],
+        },
+    },
 }

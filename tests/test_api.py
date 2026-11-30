@@ -18,7 +18,7 @@ from app.simulator import (  # noqa: E402
     PENDING,
     simulate,
 )
-from app.solver import solve  # noqa: E402
+from app.solver import _pod_components, solve  # noqa: E402
 
 client = TestClient(app)
 FAILS: list[str] = []
@@ -72,7 +72,7 @@ def test_health_and_docs():
     r = client.get("/docs")
     check(r.status_code == 200, "Swagger 文档可打开")
     r = client.get("/api/scenarios")
-    check(r.status_code == 200 and len(r.json()["scenarios"]) == 4, "列出 4 个示例")
+    check(r.status_code == 200 and len(r.json()["scenarios"]) == 5, "列出 5 个示例")
 
 
 def test_ordered_mutual():
@@ -274,6 +274,141 @@ def test_parallel_creation_batch():
     check_invariants(data["events"], 3)
 
 
+def test_six_independent_pairs():
+    print("\n[场景5] 6 对单副本互等：分组枚举，推演 ≤ 32，最小改动 6 项")
+    payload = SAMPLE_SCENARIOS["six-independent-pairs"]["scenario"]
+    scenario = ScenarioInput.model_validate(payload)
+
+    # 依赖图应切成 6 个两两连通的分量
+    comps = _pod_components(scenario)
+    check(len(comps) == 6 and all(len(c) == 2 for c in comps),
+          "依赖连通分量为 6 组、每组 2 个 Pod")
+
+    # 零改动基线：12 个 Pod 全部创建并互等，卡死
+    baseline = simulate(scenario)
+    check(not baseline["solvable"], "零改动整场卡死")
+    check(len(baseline["stuck"]) == 12, "12 个 Pod 全部报告卡住")
+
+    r = client.post("/api/solve", json=payload)
+    check(r.status_code == 200, "POST /api/solve 200")
+    data = r.json()
+    check(data["solvable"] and data["minimum_changes"] == 6, "最小改动为 6（每组 1 个 PNRA）")
+    check(data["simulation_count"] <= 32,
+          f"冷启动推演次数 {data['simulation_count']} 不超过 32")
+    targets = [c["target"] for c in data["changes"]]
+    check(targets == ["a-hs", "c-hs", "e-hs", "g-hs", "i-hs", "k-hs"],
+          "每组取字典序最小的 Service，并列结果可复现")
+    check(all(c["kind"] == "pnra" for c in data["changes"]), "改动全部为 PNRA")
+    check(data["summary"]["ready_pods"] == 12, "12 个 Pod 全部就绪")
+    check_invariants(data["events"], 12)
+
+    # 返回轨迹必须与按所选改动手工 /api/simulate 的结果逐字段一致
+    r2 = client.post(
+        "/api/simulate",
+        json={"scenario": payload, "applyParallel": [],
+              "applyPnra": targets},
+    )
+    d2 = r2.json()
+    check(r2.status_code == 200, "按所选改动手工推演 200")
+    for key in ("events", "ready_order", "summary", "stuck", "reason"):
+        check(d2.get(key) == data.get(key), f"solve 与 simulate 的 {key} 完全一致")
+
+    # 只开一个组的 PNRA：该组解锁，其余 5 组仍卡（局部试算互不影响）
+    r3 = client.post(
+        "/api/simulate",
+        json={"scenario": payload, "applyParallel": [],
+              "applyPnra": ["a-hs"]},
+    )
+    d3 = r3.json()
+    check(not d3["solvable"] and d3["summary"]["ready_pods"] == 2,
+          "只开 a-hs 时仅 a-0/b-0 就绪，其余组不受影响")
+
+
+def test_grouping_semantics():
+    print("\n[分组] 跨组依赖合并 / 共享对象只决一次 / 无解按全开核对")
+    # 跨组 DNS 依赖：a->b->c 单向链，三个 STS 必须落进同一分量
+    cross = {
+        "statefulsets": [
+            {"name": "a", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["b-hs", "b-0"]]}]},
+            {"name": "b", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["c-hs", "c-0"]]}]},
+            {"name": "c", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": []}]},
+        ],
+        "services": [
+            {"name": "a-hs", "selectorStatefulSet": "a",
+             "publishNotReadyAddresses": False},
+            {"name": "b-hs", "selectorStatefulSet": "b",
+             "publishNotReadyAddresses": False},
+            {"name": "c-hs", "selectorStatefulSet": "c",
+             "publishNotReadyAddresses": False},
+        ],
+        "allowParallel": [], "allowPublishNotReady": ["b-hs"],
+    }
+    scn = ScenarioInput.model_validate(cross)
+    check(len(_pod_components(scn)) == 1, "跨组 DNS 依赖合并为单一分量")
+    r = solve(scn)
+    check(r["solvable"] and r["minimum_changes"] == 0, "单向链零改动可解")
+
+    # 两条等待链共用 b-hs：同一分量内只对 b-hs 做一个决定、只算一次
+    shared = {
+        "statefulsets": [
+            {"name": "a", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["b-hs", "b-0"]]}]},
+            {"name": "b", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["a-hs", "a-0"]]}]},
+            {"name": "d", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["b-hs", "b-0"]]}]},
+        ],
+        "services": [
+            {"name": "a-hs", "selectorStatefulSet": "a",
+             "publishNotReadyAddresses": False},
+            {"name": "b-hs", "selectorStatefulSet": "b",
+             "publishNotReadyAddresses": False},
+            {"name": "d-hs", "selectorStatefulSet": "d",
+             "publishNotReadyAddresses": False},
+        ],
+        "allowParallel": [],
+        "allowPublishNotReady": ["a-hs", "b-hs", "d-hs"],
+    }
+    scn2 = ScenarioInput.model_validate(shared)
+    check(len(_pod_components(scn2)) == 1, "共用 Service 的等待链同属一个分量")
+    r2 = solve(scn2)
+    check(r2["minimum_changes"] == 1
+          and sum(c.target == "b-hs" for c in r2["changes"]) <= 1,
+          "共享对象只做一个决定、只算一次改动")
+
+    # 多分量无解：一组自依赖且无白名单，另一组互等有白名单
+    unsolvable = {
+        "statefulsets": [
+            {"name": "x", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["x-hs", "x-0"]]}]},
+            {"name": "p", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["q-hs", "q-0"]]}]},
+            {"name": "q", "replicas": 1, "policy": "OrderedReady",
+             "pods": [{"ordinal": 0, "requires": [["p-hs", "p-0"]]}]},
+        ],
+        "services": [
+            {"name": "x-hs", "selectorStatefulSet": "x",
+             "publishNotReadyAddresses": False},
+            {"name": "p-hs", "selectorStatefulSet": "p",
+             "publishNotReadyAddresses": False},
+            {"name": "q-hs", "selectorStatefulSet": "q",
+             "publishNotReadyAddresses": False},
+        ],
+        "allowParallel": [], "allowPublishNotReady": ["p-hs", "q-hs"],
+    }
+    scn3 = ScenarioInput.model_validate(unsolvable)
+    check(len(_pod_components(scn3)) == 2, "无依赖关系的两组拆成两个分量")
+    r3 = solve(scn3)
+    check(not r3["solvable"], "存在不可解分量时整场无解")
+    direct = simulate(scn3, set(), {"p-hs", "q-hs"})  # 所有允许项全开
+    check(direct["events"] == r3["events"] and direct["stuck"] == r3["stuck"],
+          "无解卡点与允许项全开的整场推演一致")
+    check(r3["simulation_count"] <= 32, "无解路径推演次数同样不超过 32")
+
+
 def main():
     test_health_and_docs()
     test_ordered_mutual()
@@ -282,6 +417,8 @@ def main():
     test_lexicographic_tie()
     test_validation_limits()
     test_parallel_creation_batch()
+    test_six_independent_pairs()
+    test_grouping_semantics()
     print("\n" + "=" * 60)
     if FAILS:
         print(f"自测失败 {len(FAILS)} 项：")

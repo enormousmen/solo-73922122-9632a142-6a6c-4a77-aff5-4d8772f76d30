@@ -23,8 +23,34 @@ Kubernetes 真实语义建模：
    - 给指定 Service 开启 PNRA。
 5. 硬性上限：Pod 总数 **≤ 24**，可改对象 **≤ 12**（超限或引用非法返回 422）。
 
-求解器按改动数从小到大枚举所有白名单子集（最多 2^12 = 4096 次推演），
-首个可行解即最小解；并列时按 `(改动类型, 对象名)` 字典序取最小集合，结果可复现。
+求解器先把 Pod 按依赖关系划成**连通分量**，再逐分量枚举其白名单子集
+（分量内仍按改动数从小到大、并列时按 `(改动类型, 对象名)` 字典序），
+最后合并各分量决定并整场推演一次生成轨迹。可改对象 ≤ 12，单分量最坏
+2^12 = 4096 次推演；但多组互相独立的服务合表试算时，枚举规模随分量
+**相乘式下降**——例如 6 对单副本 StatefulSet（每组 2 个 Service 候选）
+只需 `6×2 + 1 = 13` 次推演（上限 32 次），而旧的全集枚举需要 1873 次。
+
+### 分组规则（无向图，节点为 Pod）
+
+1. **OrderedReady 前序边**：同一 StatefulSet 的 Pod `i-1` 与 `i` 相连，
+   前序未就绪会阻塞后续创建，属于同一冷启动问题；
+2. **DNS 依赖边**：Pod 与其 `requires` 中的每个同伴 Pod 相连。
+
+因此跨组 DNS 依赖会把相关 Pod 自然并入同一分量统一考虑；每个可改对象
+（StatefulSet 或 Headless Service）只归属一个分量，多条等待链共用同一
+可改对象时只会对它做一个决定、只算一次改动。分量间不存在任何依赖路径，
+候选集合互不相交，可解性相互独立，故全局最小改动数 = 各分量最小改动数
+之和。局部试算在**隔离子场景**上进行，避免其他分量的死锁误伤本组判定。
+
+### 推演计数（`simulation_count`）
+
+- 每个分量的每次局部试算都计入；
+- 多分量无解时，额外按“所有允许项全开”整场推演一次核对卡点；
+- 有解时合并各分量决定后，整场推演一次生成最终轨迹（单分量时复用最后
+  一次局部试算，不重复计数）。
+
+返回的事件、轮次与卡点与 `/api/simulate` 完全一致：有解时按选中的改动
+集合核对，无解时按所有允许项全开核对。
 
 ## 2. 项目结构
 
@@ -35,8 +61,8 @@ Kubernetes 真实语义建模：
 │   ├── models.py      # Pydantic 模型与全部输入校验
 │   ├── simulator.py   # 冷启动推演引擎（创建→发布→就绪级联）
 │   └── solver.py      # 最小改动枚举求解器
-├── tests/test_api.py  # 自测（TestClient + 引擎不变量）
-├── examples/          # curl 样例请求体
+├── tests/test_api.py  # 自测（TestClient + 引擎不变量 + 分组语义）
+├── examples/          # curl 样例请求体（含 6 对独立服务合表场景）
 ├── Dockerfile
 ├── docker-compose.yml
 └── requirements.txt
@@ -114,6 +140,16 @@ curl -s -X POST http://localhost:8000/api/simulate \
 curl -s -X POST http://localhost:8000/api/solve \
   -H 'Content-Type: application/json' \
   --data @examples/solve-unsolvable.json
+
+# 6 对独立服务合表试算（13 次推演，上限 32）
+curl -s -X POST http://localhost:8000/api/solve \
+  -H 'Content-Type: application/json' \
+  --data @examples/solve-six-pairs.json
+
+# 手工只开一组的 PNRA：仅该组解锁，其余组不受影响
+curl -s -X POST http://localhost:8000/api/simulate \
+  -H 'Content-Type: application/json' \
+  --data @examples/simulate-six-pairs-one-pnra.json
 ```
 
 ## 5. 响应解读
@@ -179,9 +215,11 @@ curl -s -X POST http://localhost:8000/api/solve \
 python -I tests/test_api.py
 ```
 
-覆盖：四个内置场景、最小解/零改动/无解/字典序并列、24 Pod 与 12 对象边界、
-非法引用与越权改动 422、Parallel 批量创建与同轮级联就绪，以及每条事件流的
-顺序不变量（发布前必先创建、就绪前必先创建、记录只发布一次等）。
+覆盖：五个内置场景、最小解/零改动/无解/字典序并列、24 Pod 与 12 对象边界、
+非法引用与越权改动 422、Parallel 批量创建与同轮级联就绪、6 对独立服务的
+分组枚举（推演 ≤ 32）与 solve/simulate 逐字段一致、跨组依赖合并与共享
+对象只决一次，以及每条事件流的顺序不变量（发布前必先创建、就绪前必先
+创建、记录只发布一次等）。
 
 ## 7. 内置示例场景
 
@@ -191,3 +229,4 @@ python -I tests/test_api.py
 | `acyclic-zero-change` | 单向依赖链 | 零改动，按序号依次就绪 |
 | `unsolvable-self-lock` | 自依赖且无白名单 | 无解，输出卡住详情 |
 | `lexicographic-tie` | 跨集循环，开任一 PNRA 都能解 | 1 项改动，字典序取 `a-hs` |
+| `six-independent-pairs` | 6 对单副本 STS 组内互等，仅 12 个 Service 可改 | 6 项改动，13 次推演（≤32） |
