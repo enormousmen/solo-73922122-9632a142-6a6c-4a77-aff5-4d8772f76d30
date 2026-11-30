@@ -1,0 +1,1 @@
+{"statefulsets": [{"name": "web", "replicas": 2, "policy": "OrderedReady", "pods": [{"ordinal": 0, "requires": [["web-hs", "web-1"]]}, {"ordinal": 1, "requires": [["web-hs", "web-0"]]}]}], "services": [{"name": "web-hs", "selectorStatefulSet": "web", "publishNotReadyAddresses": false}], "allowParallel": ["web"], "allowPublishNotReady": ["web-hs"]}

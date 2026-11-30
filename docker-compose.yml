@@ -1,0 +1,8 @@
+services:
+  dns-sim:
+    build: .
+    image: sts-dns-coldstart-sim:1.0.0
+    container_name: sts-dns-coldstart-sim
+    ports:
+      - "8000:8000"
+    restart: unless-stopped
